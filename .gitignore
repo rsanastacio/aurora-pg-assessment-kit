@@ -1,0 +1,11 @@
+# Collection outputs (environment data: never commit)
+pg_assessment_*/
+pg_assessment_*.zip
+pg_assessment_*.tar.gz
+aurora_cw_v2_*/
+aurora_cw_v2_*.zip
+aurora_sizing_*.csv
+sizing_*/
+__pycache__/
+.venv/
+.DS_Store
