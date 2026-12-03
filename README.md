@@ -38,27 +38,116 @@ AWS credential: the current profile/SSO/role works if it has the read-only permi
 
 ## Quick start
 
+The examples below use these fictitious-but-realistic values. Replace them with your own.
+
+| Placeholder | Example used below | Where to find it |
+|---|---|---|
+| Cluster identifier | `billing-prod-apg` | `aws rds describe-db-clusters --query 'DBClusters[].DBClusterIdentifier'` |
+| Writer endpoint | `billing-prod-apg.cluster-c7xk2plmn9qd.us-east-1.rds.amazonaws.com` | Same command, field `Endpoint` (use the **cluster**, not the reader endpoint) |
+| Region | `us-east-1` | Region of the cluster |
+| Application database | `billing` | `\l` in `psql`, or `databases.csv` after Collection 1 |
+| Database user | `pg_assessment` | Created in Prerequisites, or your current user |
+| AWS profile | `prod-readonly` | `aws configure list-profiles` |
+
+Never put the password on the command line. Export it so it stays out of the shell history and the process list:
+
 ```bash
-export PGPASSWORD='<password>'
+read -rs -p 'DB password: ' PGPASSWORD && export PGPASSWORD
+```
 
-# Collection 1 — compatibility (one database per run)
+### Collection 1 — compatibility
+
+```bash
 ./scripts/pg_assessment_collector.sh \
-  --host=<cluster-endpoint> --user=pg_assessment \
-  --dbname=<database> --databases=<database> --db-type=aws-aurora
+  --host=billing-prod-apg.cluster-c7xk2plmn9qd.us-east-1.rds.amazonaws.com \
+  --user=pg_assessment \
+  --dbname=billing \
+  --databases=billing \
+  --db-type=aws-aurora
+```
 
-# Collection 2 — CloudWatch + Performance Insights
+| Parameter | Required | What it is for |
+|---|---|---|
+| `--host` | Yes | Writer endpoint of the cluster. The script connects over the network; it never runs on the instance |
+| `--user` | Yes | Database user with `pg_monitor`. The password comes from `PGPASSWORD` |
+| `--dbname` | No (default `postgres`) | Database used for the **first** connection. Point it at the application database so the run works even if `postgres` is locked down |
+| `--databases` | No (default: all) | Restricts the collection to these databases. **Use one database per run** so each bundle maps to a single application database |
+| `--db-type` | No (default `generic`) | Source platform, recorded in the bundle metadata. Use `aws-aurora` here. Other values: `aws-rds`, `azure-flexible`, `azure-single`, `gcp-cloudsql`, `supabase` |
+| `--port` | No (default `5432`) | Port, if the cluster does not use the default |
+| `--ssl-mode` | No (default `require`) | `disable`, `prefer`, `require` or `verify-full` |
+| `--exclude-databases` | No | Inverse of `--databases`: collects everything except the listed ones |
+| `--connection-string` | No | Replaces `--host`/`--user`/`--dbname` with a single URI |
+
+Output: `pg_assessment_<date>_<time>.zip`
+
+### Collection 2 — CloudWatch and Performance Insights
+
+```bash
 python3 scripts/aurora_cloudwatch_collector_v2.py \
-  --cluster-identifier <cluster-identifier> --region <region> --profile <aws-profile>
+  --cluster-identifier billing-prod-apg \
+  --region us-east-1 \
+  --profile prod-readonly
+```
 
-# Collection 2 with Enhanced Monitoring (OS metrics down to 1 s + per-process CPU/memory)
+| Parameter | Required | What it is for |
+|---|---|---|
+| `--cluster-identifier` | Yes | Aurora **cluster** identifier, not an instance one. The script discovers every instance and its role (writer/reader) |
+| `--region` | Yes | Region of the cluster |
+| `--profile` | No | AWS profile. Without it, the script uses `AWS_PROFILE` or the default credential chain |
+| `--output-dir` | No (default `.`) | Where to write the ZIP |
+| `--resolutions` | No (default `60:15,300:30,3600:30`) | `period_seconds:days` pairs. The default reads 1 min for 15 days, 5 min and 1 h for 30 days. Lower it to shorten the run: `--resolutions 300:7` |
+| `--percentiles` | No (default `p50,p90,p99`) | CloudWatch percentiles. `--percentiles ""` disables them |
+| `--no-usage` | No | Skips the account-level RDS quota metrics (`AWS/Usage`) |
+| `--no-pi` | No | Skips Performance Insights. Use it if the credential has no `pi:*` permission |
+| `--no-sql-text` | No | Keeps the top-SQL ranking but drops the query text |
+| `--workers` | No (default `8`) | Parallel CloudWatch queries. Lower it to `4` if you hit throttling |
+
+Output: `aurora_cw_v2_billing-prod-apg_<date>_<time>.zip`
+
+A shorter, lighter run — 7 days at 5 min, no account metrics, no query text:
+
+```bash
 python3 scripts/aurora_cloudwatch_collector_v2.py \
-  --cluster-identifier <cluster-identifier> --region <region> --profile <aws-profile> \
-  --enhanced-monitoring --em-days 2
+  --cluster-identifier billing-prod-apg \
+  --region us-east-1 \
+  --profile prod-readonly \
+  --resolutions 300:7 \
+  --no-usage \
+  --no-sql-text \
+  --output-dir ./collection
+```
 
-# Optional — bytes per row
-psql "host=<cluster-endpoint> user=pg_assessment dbname=<database> sslmode=require" \
+### Collection 2 with Enhanced Monitoring
+
+Add this only when you need OS detail below one minute, or CPU and memory per OS process. It requires `logs:FilterLogEvents` and an instance whose `MonitoringInterval` is not 0.
+
+```bash
+python3 scripts/aurora_cloudwatch_collector_v2.py \
+  --cluster-identifier billing-prod-apg \
+  --region us-east-1 \
+  --profile prod-readonly \
+  --enhanced-monitoring \
+  --em-days 1
+```
+
+| Parameter | Required | What it is for |
+|---|---|---|
+| `--enhanced-monitoring` | Yes, to enable it | Reads the `RDSOSMetrics` CloudWatch Logs group. Off by default |
+| `--em-days` | No (default `2`) | Days to read, 1 to 30. **At a 1-second interval, 1 day is already ~86,000 events per instance** — start at 1 |
+| `--em-raw-process-list` | No | One row per process ID with the **full** process name. The default aggregates by a sanitised name, dropping database user, database and client IP |
+
+### Optional — bytes per row
+
+Converts rows/s from Performance Insights into write bytes/s. Runs at any time, with the same user as Collection 1.
+
+```bash
+psql "host=billing-prod-apg.cluster-c7xk2plmn9qd.us-east-1.rds.amazonaws.com user=pg_assessment dbname=billing sslmode=require" \
   -f scripts/aurora_table_row_size.sql
 ```
+
+Output: `aurora_table_row_size.csv`
+
+### What to share
 
 | Collection | Output |
 |---|---|

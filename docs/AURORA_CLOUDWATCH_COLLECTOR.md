@@ -246,6 +246,7 @@ docs: https://aws.amazon.com/cloudwatch/pricing/
 | Symptom | Cause | Action |
 |---|---|---|
 | `boto3 is required` | `boto3` not installed | `python3 -m pip install --user boto3` |
+| `Could not create an AWS session: The config profile (...) could not be found` | Profile name wrong or not configured | `aws configure list-profiles` |
 | `AWS authentication failed: ... Token has expired` | Expired SSO session | `aws sso login --profile <profile>` and run again |
 | `Cluster not found: <id>` | Wrong name, region or account | Check `--cluster-identifier`, `--region`, `--profile` |
 | `<id> is not an Aurora cluster` | Non-Aurora RDS cluster identifier | Use the Aurora cluster |
@@ -276,7 +277,7 @@ docs: https://aws.amazon.com/cloudwatch/pricing/
 
 | Version | Change |
 |---|---|
-| 2.3.0 | Opt-in `--enhanced-monitoring`: OS metrics from the `RDSOSMetrics` CloudWatch Logs group at the instance interval (down to 1 s) and per-process CPU/memory, with process names sanitised by default; `--em-days`, `--em-raw-process-list` |
+| 2.3.0 | Opt-in `--enhanced-monitoring`: OS metrics from the `RDSOSMetrics` CloudWatch Logs group at the instance interval (down to 1 s) and per-process CPU/memory, with process names sanitised by default; `--em-days`, `--em-raw-process-list`. Clean errors for an unknown AWS profile and a cluster that does not exist |
 | 2.2.0 | Performance Insights: 1-min `db.*`/`os.*` counters, top SQL and top waits by DB load; `--no-pi`, `--no-sql-text`; `pi:*` permissions |
 | 2.1.1 | Output directory created only after authentication and cluster lookup |
 | 2.1.0 | Window capped at 30 days; default resolution 60s/15d, 300s/30d, 3600s/30d |

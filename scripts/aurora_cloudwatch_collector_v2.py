@@ -141,7 +141,13 @@ def dims_scope(dims: list[dict]) -> str:
 # ---------------------------------------------------------------- inventory
 
 def collect_inventory(rds, cluster_id: str) -> dict:
-    clusters = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"]
+    try:
+        clusters = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"]
+    except ClientError as exc:
+        # describe_db_clusters raises DBClusterNotFoundFault instead of returning an empty list.
+        if exc.response.get("Error", {}).get("Code") == "DBClusterNotFoundFault":
+            raise SystemExit(f"Cluster not found: {cluster_id} (check --cluster-identifier, --region and --profile)")
+        raise SystemExit(f"Could not read the cluster: {exc}")
     if not clusters:
         raise SystemExit(f"Cluster not found: {cluster_id}")
     cluster = clusters[0]
@@ -631,12 +637,15 @@ def main() -> int:
     run_name = f"aurora_cw_v2_{args.cluster_identifier}_{stamp}"
     out_dir = Path(args.output_dir) / run_name
 
-    session = boto3.Session(profile_name=args.profile, region_name=args.region)
     cfg = Config(retries={"max_attempts": 10, "mode": "adaptive"})
-    rds = session.client("rds", config=cfg)
-    cw = session.client("cloudwatch", config=cfg)
-    pi = session.client("pi", config=cfg)
-    logs = session.client("logs", config=cfg)
+    try:
+        session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        rds = session.client("rds", config=cfg)
+        cw = session.client("cloudwatch", config=cfg)
+        pi = session.client("pi", config=cfg)
+        logs = session.client("logs", config=cfg)
+    except (BotoCoreError, ClientError) as exc:
+        raise SystemExit(f"Could not create an AWS session: {exc}")
 
     log(f"Aurora CloudWatch collector v{VERSION} — cluster {args.cluster_identifier} ({args.region})")
     try:

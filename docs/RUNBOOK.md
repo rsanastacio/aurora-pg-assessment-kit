@@ -290,6 +290,7 @@ If you created an AWS policy/credential only for this collection, remove it too.
 | `AWS authentication failed: ... Token has expired` | Expired SSO session | `aws sso login --profile <aws-profile>` and run again |
 | `AccessDenied` / `not authorized to perform: rds:Describe...` or `cloudwatch:...` | Incomplete IAM policy | Attach the policy from Step 1.3 |
 | `Cluster not found: <cluster-identifier>` | Wrong name, region or account | Check `--cluster-identifier`, `--region` and `--profile` |
+| `Could not create an AWS session: The config profile (...) could not be found` | Profile name wrong or not configured | `aws configure list-profiles` |
 | `FAILED: N errors recorded in manifest.json` (exit 2) | Some queries failed | Share the ZIP anyway; the errors are in `manifest.json` |
 | `SKIPPED — Performance Insights disabled` | Performance Insights disabled on the instance | Enable it (Step 1.3) and collect after a few days, or continue without rows/s |
 | `ERROR collecting Performance Insights: ... AccessDeniedException` | Missing `pi:*` permission (or `kms:Decrypt` on the PI key) | Attach the policy from Step 1.3 and run again |
