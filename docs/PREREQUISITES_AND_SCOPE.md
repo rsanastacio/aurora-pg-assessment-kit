@@ -5,7 +5,7 @@ Target: provisioned Amazon Aurora PostgreSQL. Two collections, both read-only. N
 | Collection | Script | Source | Output file |
 |---|---|---|---|
 | 1. Compatibility | `pg_assessment_collector.sh` (v2.0) | PostgreSQL catalog, via `psql` | `pg_assessment_<date>.zip` |
-| 2. Metrics | `aurora_cloudwatch_collector_v2.py` (v2.2.0) | AWS APIs (RDS, CloudWatch and Performance Insights); does not connect to the database | `aurora_cw_v2_<cluster-identifier>_<date>.zip` |
+| 2. Metrics | `aurora_cloudwatch_collector_v2.py` (v2.3.0) | AWS APIs (RDS, CloudWatch, Performance Insights and, opt-in, CloudWatch Logs); does not connect to the database | `aurora_cw_v2_<cluster-identifier>_<date>.zip` |
 | Optional: bytes per row | `aurora_table_row_size.sql` | Catalog statistics (`pg_class`), via `psql` | `aurora_table_row_size.csv` |
 
 All outputs are compressed text files (CSV, JSON, TXT). Open and review them before sharing if internal policy requires it.
@@ -20,7 +20,7 @@ All outputs are compressed text files (CSV, JSON, TXT). Open and review them bef
 |---|---|---|
 | OS | Linux or macOS with `bash` | Linux, macOS or Windows |
 | Software | `psql` client (`apt install postgresql-client` / `brew install libpq`) and `zip` (if missing, the script produces `.tar.gz`) | Python 3.9+ and `boto3` (`pip install boto3`) |
-| Machine | Terminal with database access (TCP 5432 to the cluster endpoint) | Terminal with HTTPS access to the AWS APIs in the cluster region (`rds`, `monitoring`, `pi`, `sts`) |
+| Machine | Terminal with database access (TCP 5432 to the cluster endpoint) | Terminal with HTTPS access to the AWS APIs in the cluster region (`rds`, `monitoring`, `pi`, `sts`, and `logs` with `--enhanced-monitoring`) |
 | Free disk | < 50 MB | ~500 MB (temporary files before the ZIP) |
 | Performance Insights | — | **Recommended enabled** on every instance, for at least 7 days. Without it, rows written/read per second are not collected (the collection continues with CloudWatch only) |
 
@@ -162,6 +162,7 @@ docs: CloudWatch pricing https://aws.amazon.com/cloudwatch/pricing/
 | `pi:ListAvailableResourceMetrics` | List the Performance Insights counters of each instance |
 | `pi:GetResourceMetrics` | 1-min series of the counters |
 | `pi:DescribeDimensionKeys` | Top SQL and top wait events by DB load |
+| `logs:FilterLogEvents` | Enhanced Monitoring events in the `RDSOSMetrics` log group (only with `--enhanced-monitoring`) |
 
 ### 3.2 Output files
 
@@ -177,6 +178,8 @@ docs: CloudWatch pricing https://aws.amazon.com/cloudwatch/pricing/
 | `pi_datapoints_60s.csv.gz` | 1 row per minute per counter and instance (`avg`, `max`); window = the lower of PI retention and 30 days |
 | `pi_top_sql.csv` | Top 25 SQL by DB load per instance (**tokenized** text, up to 300 characters; omitted with `--no-sql-text`) |
 | `pi_top_waits.csv` | Top 25 wait events by DB load per instance |
+| `em_datapoints.csv.gz` | Enhanced Monitoring OS metrics (only with `--enhanced-monitoring`): one row per timestamp, instance and metric path |
+| `em_process_list.csv.gz` | Enhanced Monitoring process data (only with `--enhanced-monitoring`): aggregated by **sanitised** process name, or per process ID with the full name using `--em-raw-process-list` |
 | `manifest.json` | Version, run parameters, counts, PI status per instance, estimated cost and error list |
 
 `datapoints_*.csv.gz` columns: `timestamp` (UTC, ISO 8601), `namespace`, `metric`, `scope`, `dimensions`, `period_s`, `Average`, `Maximum`, `Minimum`, `Sum`, `SampleCount`, `p50`, `p90`, `p99`. Other files: see `AURORA_CLOUDWATCH_COLLECTOR.md`, section 4.
@@ -362,11 +365,34 @@ The script collects every `db.*` and `os.*` counter that Performance Insights ex
 
 docs: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/USER_PerfInsights_Counters.html
 
+### 3.7.2 Enhanced Monitoring (per instance, opt-in)
+
+Only collected with `--enhanced-monitoring`. RDS writes these metrics to the **`RDSOSMetrics` CloudWatch Logs group** (one JSON event per monitoring interval, one log stream per instance), not to CloudWatch metrics.
+
+| Group | Fields |
+|---|---|
+| `cpuUtilization` | `guest`, `idle`, `irq`, `nice`, `steal`, `system`, `total`, `user`, `wait` |
+| `memory` | `active`, `buffers`, `cached`, `dirty`, `free`, `hugePagesFree/Rsvd/Size/Surp/Total`, `inactive`, `mapped`, `pageTables`, `slab`, `total`, `writeback` |
+| `swap` | `total`, `in`, `out`, `free`, `cached` |
+| `tasks` | `blocked`, `running`, `sleeping`, `stopped`, `total`, `zombie` |
+| `loadAverageMinute` | `one`, `five`, `fifteen` |
+| `network` (per interface) | `rx`, `tx` |
+| `fileSys` (per mount point) | `maxFiles`, `total`, `used`, `usedFilePercent`, `usedFiles`, `usedPercent` |
+| `diskIO` — Aurora cluster volume | `readIOsPS`, `writeIOsPS`, `readLatency`, `writeLatency`, `readThroughput`, `writeThroughput`, `diskQueueDepth` |
+| `diskIO` — local storage (`rdstemp`) | `readIOsPS`, `writeIOsPS`, `readKb`, `readKbPS`, `writeKb`, `writeKbPS`, `avgQueueLen`, `avgReqSz`, `await`, `rrqmPS`, `wrqmPS`, `tps`, `util` |
+| **`processList`** | `name`, `id`, `parentID`, `tgid`, `cpuUsedPc`, `memoryUsedPc`, `rss`, `vss` — **per process** |
+
+Granularity is the instance's monitoring interval (1, 5, 10, 15, 30 or 60 s); window is `--em-days` (default 2). Metrics are measured by an agent inside the instance, so they can differ slightly from the hypervisor-measured CloudWatch values.
+
+**Process names and privacy.** A raw PostgreSQL backend process name carries the database user, database name, client IP and the running command, for example `postgres: appuser orders 10.0.1.23(5544) REFRESH MATERIALIZED VIEW`. **By default the collector removes the user, database, client IP and PIDs** and aggregates by the remaining name (`postgres: REFRESH MATERIALIZED VIEW`), so no connection identity is written. `--em-raw-process-list` writes one row per process ID with the full, unsanitised name — use it only when per-process detail is required and the content has been cleared for sharing.
+
+docs: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/USER_Monitoring-Available-OS-Metrics.html
+
 ### 3.8 What Collection 2 does not capture
 
 - Database connections or any table data.
 - Logs (CloudWatch Logs, PostgreSQL logs).
-- Per-process Enhanced Monitoring (OS process list).
+- Enhanced Monitoring, unless `--enhanced-monitoring` is passed (see 3.7.2).
 - Performance Insights for instances with PI disabled (shown as `SKIPPED` in the manifest).
 - Full query text: top SQL has only the text tokenized by Performance Insights, up to 300 characters.
 - Credentials, passwords, Secrets Manager content.

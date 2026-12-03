@@ -9,7 +9,7 @@ Every collection is **read-only**, runs **at any time of day**, and reads no tab
 | Path | Use |
 |---|---|
 | `scripts/pg_assessment_collector.sh` | Collection 1 — compatibility (PostgreSQL catalog: versions, settings, extensions, tables, partitions, functions, roles) |
-| `scripts/aurora_cloudwatch_collector_v2.py` | Collection 2 — CloudWatch metrics (30 days) and Performance Insights counters (rows/s, commits/s, top SQL, waits) |
+| `scripts/aurora_cloudwatch_collector_v2.py` | Collection 2 — CloudWatch metrics (30 days), Performance Insights counters (rows/s, commits/s, top SQL, waits) and, opt-in, Enhanced Monitoring OS metrics |
 | `scripts/aurora_table_row_size.sql` | Optional — bytes per row of the 50 largest tables |
 | `docs/RUNBOOK.md` | Step-by-step execution guide |
 | `docs/PREREQUISITES_AND_SCOPE.md` | Prerequisites and detailed scope (for security review) |
@@ -21,7 +21,7 @@ Every collection is **read-only**, runs **at any time of day**, and reads no tab
 |---|---|---|
 | Software | `bash`, `psql` | Python 3.9+ with `boto3` |
 | Access | Terminal with TCP 5432 to the cluster endpoint | HTTPS to the AWS APIs in the region (`rds`, `monitoring`, `pi`, `sts`) |
-| Credential | New or existing database user with `pg_monitor` | New or current AWS credential with `rds:Describe*`, `cloudwatch:ListMetrics`/`GetMetricData`, `pi:ListAvailableResourceMetrics`/`GetResourceMetrics`/`DescribeDimensionKeys` |
+| Credential | New or existing database user with `pg_monitor` | New or current AWS credential with `rds:Describe*`, `cloudwatch:ListMetrics`/`GetMetricData`, `pi:ListAvailableResourceMetrics`/`GetResourceMetrics`/`DescribeDimensionKeys` (plus `logs:FilterLogEvents` for `--enhanced-monitoring`) |
 | On the cluster | — | **Performance Insights enabled** on every instance, ideally for 7+ days |
 
 Database user: create a dedicated one, or use the user already logged in if it has `pg_monitor` (the master user inherits it).
@@ -50,6 +50,11 @@ export PGPASSWORD='<password>'
 python3 scripts/aurora_cloudwatch_collector_v2.py \
   --cluster-identifier <cluster-identifier> --region <region> --profile <aws-profile>
 
+# Collection 2 with Enhanced Monitoring (OS metrics down to 1 s + per-process CPU/memory)
+python3 scripts/aurora_cloudwatch_collector_v2.py \
+  --cluster-identifier <cluster-identifier> --region <region> --profile <aws-profile> \
+  --enhanced-monitoring --em-days 2
+
 # Optional — bytes per row
 psql "host=<cluster-endpoint> user=pg_assessment dbname=<database> sslmode=require" \
   -f scripts/aurora_table_row_size.sql
@@ -72,6 +77,7 @@ psql "host=<cluster-endpoint> user=pg_assessment dbname=<database> sslmode=requi
 | Bytes per row (to convert rows/s into MB/s) | Optional query |
 | CPU, memory, cache, working set | Collection 2 (CloudWatch + `db.IO.storage_blks_read`, `db.Cache.blks_hit`) |
 | Heaviest queries and waits | Collection 2 (`pi_top_sql.csv`, `pi_top_waits.csv`) |
+| Sub-minute spikes and CPU/memory per OS process | Collection 2 with `--enhanced-monitoring` (`em_datapoints.csv.gz`, `em_process_list.csv.gz`) |
 | Writer vs reader | Collection 2 (per-role and per-instance dimensions) |
 
 ## Using the kit on a new cluster
@@ -95,8 +101,9 @@ psql "host=<cluster-endpoint> user=pg_assessment dbname=<database> sslmode=requi
 
 - **Collection 1:** use `--databases` with one database per run, so each bundle maps to a single application database.
 - **Collection 2:** CloudWatch is capped at 30 days before the run (1 min only for the last 15 days). Performance Insights: window = configured retention (7 days by default), up to 30 days. Instances without PI show as `SKIPPED`.
+- **Enhanced Monitoring:** off by default. The `os.*` counters from Performance Insights already mirror the same OS groups at 1-minute granularity; use `--enhanced-monitoring` only for sub-minute detail or per-process attribution. Volume grows fast at a 1 s monitoring interval — start with `--em-days 1`.
 - **WAL:** Aurora does not expose WAL volume in SQL (`pg_stat_wal` unsupported, `wal_bytes` = 0). Use `WriteThroughput` (CloudWatch) and rows/s (PI).
-- **Privacy:** `inventory.json` contains endpoints, ARNs, network IDs and tags; `pi_top_sql.csv` contains tokenized query text (use `--no-sql-text` to omit it). Details in `docs/AURORA_CLOUDWATCH_COLLECTOR.md`, section 6.
+- **Privacy:** `inventory.json` contains endpoints, ARNs, network IDs and tags; `pi_top_sql.csv` contains tokenized query text (use `--no-sql-text` to omit it); Enhanced Monitoring process names are sanitised by default (`--em-raw-process-list` keeps the raw names, which include database user, database and client IP). Details in `docs/AURORA_CLOUDWATCH_COLLECTOR.md`, section 6.
 
 ## Tests
 
@@ -113,5 +120,5 @@ Validated on provisioned Aurora PostgreSQL 17.11 (db.r6i.large), Performance Ins
 | Script | Version |
 |---|---|
 | `pg_assessment_collector.sh` | 2.0 |
-| `aurora_cloudwatch_collector_v2.py` | 2.2.0 |
+| `aurora_cloudwatch_collector_v2.py` | 2.3.0 |
 | `aurora_table_row_size.sql` | 1.0 |

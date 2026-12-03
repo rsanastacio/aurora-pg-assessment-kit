@@ -97,6 +97,16 @@ Use the AWS credential you are already logged in with (profile, SSO or role), or
 }
 ```
 
+With `--enhanced-monitoring`, add one more statement:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "logs:FilterLogEvents",
+  "Resource": "arn:aws:logs:<region>:<account-id>:log-group:RDSOSMetrics:*"
+}
+```
+
 Check the credential and its permissions (each command must return a value, not `AccessDenied`):
 
 ```bash
@@ -210,12 +220,27 @@ If any instance shows `False`, enable Performance Insights (no restart required)
    ```
 5. Keep the file `aurora_cw_v2_<cluster-identifier>_<date>_<time>.zip`.
 
+#### Optional — Enhanced Monitoring
+
+Only if you need sub-minute OS detail or CPU/memory per OS process. It is off by default, needs `logs:FilterLogEvents` and only works on instances whose `MonitoringInterval` is not 0.
+
+```bash
+python3 aurora_cloudwatch_collector_v2.py \
+  --cluster-identifier <cluster-identifier> \
+  --region <region> \
+  --profile <aws-profile> \
+  --enhanced-monitoring --em-days 2
+```
+
+Instances with Enhanced Monitoring disabled show as `SKIPPED — Enhanced Monitoring disabled` and the rest of the collection continues. On a 1-second monitoring interval the volume is large: start with `--em-days 1`.
+
 **Notes**
 
 - Run once, **at any time of day**: the script reads the history of the **30 days before the run**. CloudWatch: 1 min for the last 15 days, 5 min and 1 h for 30 days. Performance Insights: 1 min over the retention period (7 days by default), up to 30 days.
 - To leave the top SQL text out, add `--no-sql-text`.
 - API cost: the script prints the CloudWatch estimate at the end (test: ~US$ 0.10 for 1 instance). Performance Insights calls fall within the free tier of 1 million API requests/month.
 - Test run time: ~160 s for 1 instance. With more instances, time grows proportionally.
+- `--enhanced-monitoring` adds time and output size proportional to the monitoring interval and `--em-days`.
 - Expected file size: tens to hundreds of MB.
 
 ### Optional — bytes per row
@@ -268,4 +293,6 @@ If you created an AWS policy/credential only for this collection, remove it too.
 | `FAILED: N errors recorded in manifest.json` (exit 2) | Some queries failed | Share the ZIP anyway; the errors are in `manifest.json` |
 | `SKIPPED — Performance Insights disabled` | Performance Insights disabled on the instance | Enable it (Step 1.3) and collect after a few days, or continue without rows/s |
 | `ERROR collecting Performance Insights: ... AccessDeniedException` | Missing `pi:*` permission (or `kms:Decrypt` on the PI key) | Attach the policy from Step 1.3 and run again |
+| `SKIPPED — Enhanced Monitoring disabled` | `MonitoringInterval = 0` on the instance | Enable Enhanced Monitoring (no restart needed) and collect later, or drop the flag |
+| `ERROR collecting Enhanced Monitoring: ... AccessDeniedException ... logs:` | Missing `logs:FilterLogEvents` | Add the optional statement from Step 1.3 |
 | `boto3 is required` | `boto3` not installed | `python3 -m pip install --user boto3` |

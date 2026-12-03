@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Aurora CloudWatch collector v2: collects every CloudWatch metric of one Aurora cluster in a single run.
 
-Read-only: uses only RDS Describe*, CloudWatch ListMetrics/GetMetricData and Performance Insights read APIs.
+Read-only: uses only RDS Describe*, CloudWatch ListMetrics/GetMetricData, Performance Insights read APIs
+and (opt-in) CloudWatch Logs FilterLogEvents.
 Never connects to the database.
 
 Coverage
@@ -13,6 +14,8 @@ Coverage
   - Window: last 30 days before the run (hard cap). Resolutions 60s/15d (1-min retention limit), 300s/30d, 3600s/30d.
   - Performance Insights (per instance, when enabled): every os.*/db.* counter at 1 min (rows inserted/updated/
     deleted/s, commits/s, blocks read/hit...) for min(PI retention, 30) days, plus top SQL and waits by DB load.
+  - Enhanced Monitoring (opt-in, --enhanced-monitoring): OS metrics at the instance's monitoring interval
+    (down to 1s) from the RDSOSMetrics CloudWatch Logs group, including per-process CPU and memory.
 
 Output: one ZIP with inventory, metric catalog, datapoints per resolution (CSV.gz), summary and manifest.
 
@@ -24,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import re
 import json
 import shutil
 import sys
@@ -40,7 +44,7 @@ try:
 except ImportError:
     sys.exit("boto3 is required: pip install boto3")
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 # Every metric in AWS/RDS for Aurora (cluster-level + instance-level).
 # docs: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.AuroraMonitoring.Metrics.html
@@ -414,6 +418,162 @@ def collect_performance_insights(pi, instances: list[dict], out_dir: Path, end: 
     return summary_rows, report, errors
 
 
+# ---------------------------------------------------------------- enhanced monitoring
+
+# Enhanced Monitoring writes one JSON event per interval to CloudWatch Logs (not CloudWatch metrics),
+# in log group RDSOSMetrics, one log stream per instance named after its DbiResourceId.
+# docs: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/USER_Monitoring-Available-OS-Metrics.html
+EM_LOG_GROUP = "RDSOSMetrics"
+EM_DEFAULT_DAYS = 2
+# Groups whose JSON value is a list of dicts; the second item names the sub-key.
+EM_LIST_GROUPS = {"diskIO": "device", "fileSys": "mountPoint", "network": "interface"}
+EM_SCALAR_EXTRAS = ("numVCPUs", "uptime")
+# A PostgreSQL backend's process name carries "<user> <db> <client-ip>(<port>) <command>".
+# Drop the identifying prefix and PIDs: keeps what the process is doing, without user, database or client IP.
+EM_PROC_CONN = re.compile(r"^(postgres:\s*)\S+\s+\S+\s+\S+\(\d+\)\s*")
+EM_PROC_PID = re.compile(r"\b(PID|pid)\s+\d+")
+
+
+def em_process_name(name: str, raw: bool) -> str:
+    if raw:
+        return name
+    return EM_PROC_PID.sub(r"\1", EM_PROC_CONN.sub(r"\1", name or "")).strip()
+
+
+def em_flatten(payload: dict):
+    """Yield (metric_path, value) for every numeric field, excluding processList."""
+    for key, val in payload.items():
+        if key == "processList":
+            continue
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if key in EM_SCALAR_EXTRAS:
+                yield key, val
+        elif isinstance(val, dict):
+            for sub, v in val.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    yield f"{key}.{sub}", v
+        elif isinstance(val, list) and key in EM_LIST_GROUPS:
+            name_field = EM_LIST_GROUPS[key]
+            for idx, item in enumerate(val):
+                if not isinstance(item, dict):
+                    continue
+                # The Aurora cluster-volume diskIO entry has no `device`; name it explicitly.
+                name = str(item.get(name_field) or ("cluster" if key == "diskIO" else idx)).strip("/") or "root"
+                for sub, v in item.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        yield f"{key}.{name}.{sub}", v
+
+
+def em_fetch_events(logs, resource_id: str, start: datetime, end: datetime):
+    """Yield parsed Enhanced Monitoring payloads from the instance's RDSOSMetrics log stream."""
+    kw = {"logGroupName": EM_LOG_GROUP, "logStreamNames": [resource_id],
+          "startTime": int(start.timestamp() * 1000), "endTime": int(end.timestamp() * 1000)}
+    while True:
+        resp = logs.filter_log_events(**kw)
+        for ev in resp.get("events", []):
+            try:
+                payload = json.loads(ev["message"])
+            except (ValueError, KeyError):
+                continue
+            ts = payload.get("timestamp")
+            if isinstance(ts, str):
+                try:
+                    stamp = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+                except ValueError:
+                    stamp = datetime.fromtimestamp(ev["timestamp"] / 1000, timezone.utc)
+            else:
+                stamp = datetime.fromtimestamp(ev["timestamp"] / 1000, timezone.utc)
+            yield stamp, payload
+        token = resp.get("nextToken")
+        if not token:
+            return
+        kw["nextToken"] = token
+
+
+def collect_enhanced_monitoring(logs, instances: list[dict], out_dir: Path, end: datetime,
+                                days: int, raw_process_list: bool):
+    """Collect Enhanced Monitoring OS metrics from CloudWatch Logs. Returns (summary_rows, report, errors)."""
+    summary_rows, report, errors = [], {}, []
+    dp_fh = gzip.open(out_dir / "em_datapoints.csv.gz", "wt", newline="")
+    dp = csv.writer(dp_fh)
+    dp.writerow(["timestamp", "instance", "role", "metric", "value"])
+    pl_fh = gzip.open(out_dir / "em_process_list.csv.gz", "wt", newline="")
+    pl = csv.writer(pl_fh)
+    if raw_process_list:
+        pl.writerow(["timestamp", "instance", "role", "name", "id", "parentID", "tgid",
+                     "cpuUsedPc", "memoryUsedPc", "rss_kb", "vss_kb"])
+    else:
+        pl.writerow(["timestamp", "instance", "role", "name", "processes",
+                     "cpuUsedPc_sum", "memoryUsedPc_sum", "rss_kb_sum"])
+    try:
+        start = end - timedelta(days=days)
+        for inst in instances:
+            iid = inst["DBInstanceIdentifier"]
+            role = "WRITER" if inst["_IsClusterWriter"] else "READER"
+            interval = inst.get("MonitoringInterval") or 0
+            entry = {"enabled": interval > 0, "monitoring_interval_s": interval}
+            report[iid] = entry
+            if not interval:
+                entry["skipped"] = "Enhanced Monitoring disabled on this instance (MonitoringInterval=0)"
+                log(f"  {iid}: SKIPPED — Enhanced Monitoring disabled")
+                continue
+            entry["window_days"] = days
+            try:
+                log(f"  {iid}: reading {EM_LOG_GROUP} at {interval}s, last {days} days ...")
+                series: dict[str, list[tuple[datetime, float]]] = {}
+                events = rows = pl_rows = 0
+                for stamp, payload in em_fetch_events(logs, inst["DbiResourceId"], start, end):
+                    events += 1
+                    for metric, value in em_flatten(payload):
+                        dp.writerow([stamp.isoformat(), iid, role, metric, value])
+                        series.setdefault(metric, []).append((stamp, float(value)))
+                        rows += 1
+                    procs = [p for p in payload.get("processList", []) or [] if isinstance(p, dict)]
+                    if raw_process_list:
+                        for p in procs:
+                            pl.writerow([stamp.isoformat(), iid, role, p.get("name", ""), p.get("id", ""),
+                                         p.get("parentID", ""), p.get("tgid", ""), p.get("cpuUsedPc", ""),
+                                         p.get("memoryUsedPc", ""), p.get("rss", ""), p.get("vss", "")])
+                            pl_rows += 1
+                    else:
+                        agg: dict[str, list[float]] = {}
+                        for p in procs:
+                            a = agg.setdefault(em_process_name(str(p.get("name", "")), False), [0.0, 0.0, 0.0, 0.0])
+                            a[0] += 1
+                            a[1] += float(p.get("cpuUsedPc") or 0)
+                            a[2] += float(p.get("memoryUsedPc") or 0)
+                            a[3] += float(p.get("rss") or 0)
+                        for name, a in sorted(agg.items()):
+                            pl.writerow([stamp.isoformat(), iid, role, name, int(a[0]),
+                                         round(a[1], 2), round(a[2], 2), int(a[3])])
+                            pl_rows += 1
+                if not events:
+                    entry["skipped"] = (f"no events in {EM_LOG_GROUP} for the last {days} days "
+                                        "(check the log group retention)")
+                    log(f"  {iid}: no Enhanced Monitoring events found in the window")
+                    continue
+                for metric, vals in series.items():
+                    vals.sort(key=lambda x: x[0])
+                    summary_rows.append({"namespace": "EnhancedMonitoring", "metric": metric, "scope": "instance",
+                                         "dimensions": f"DBInstanceIdentifier={iid}", "period_s": interval,
+                                         "stat": "Value", "unit_doc": "", **summarize(vals)})
+                entry.update(events=events, metrics=len(series), rows=rows, process_rows=pl_rows)
+                log(f"  {iid}: {events:,} events, {len(series)} metrics, {rows:,} rows, {pl_rows:,} process rows")
+            except (BotoCoreError, ClientError) as exc:
+                code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+                if code == "ResourceNotFoundException":
+                    entry["skipped"] = f"log group {EM_LOG_GROUP} or stream not found"
+                    log(f"  {iid}: SKIPPED — {EM_LOG_GROUP} log group or stream not found")
+                    continue
+                errors.append({"source": "enhanced_monitoring", "instance": iid, "error": str(exc)})
+                entry["error"] = str(exc)
+                log(f"  {iid}: ERROR collecting Enhanced Monitoring: {exc}")
+    finally:
+        for fh in (dp_fh, pl_fh):
+            fh.close()
+    return summary_rows, report, errors
+
+
 def summarize(values: list[tuple[datetime, float]]) -> dict:
     if not values:
         return {"points": 0}
@@ -451,8 +611,20 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--no-pi", action="store_true", help="skip Performance Insights counters, top SQL and waits")
     ap.add_argument("--no-sql-text", action="store_true", help="omit SQL text from pi_top_sql.csv (keeps SQL ids)")
+    ap.add_argument("--enhanced-monitoring", action="store_true",
+                    help="also collect Enhanced Monitoring OS metrics from the RDSOSMetrics CloudWatch Logs group "
+                         "(sub-minute granularity and per-process CPU/memory); off by default")
+    ap.add_argument("--em-days", type=int, default=EM_DEFAULT_DAYS,
+                    help=f"days of Enhanced Monitoring to read, 1..{MAX_DAYS_BACK} (default: {EM_DEFAULT_DAYS}); "
+                         "the volume grows with a smaller monitoring interval")
+    ap.add_argument("--em-raw-process-list", action="store_true",
+                    help="write one Enhanced Monitoring row per process ID, with the full process name. "
+                         "PostgreSQL backend names include the database user, database and client IP; "
+                         "the default aggregates by a sanitised name instead")
     args = ap.parse_args()
     resolutions = parse_resolutions(args.resolutions)
+    if args.enhanced_monitoring and not 1 <= args.em_days <= MAX_DAYS_BACK:
+        raise SystemExit(f"--em-days must be 1..{MAX_DAYS_BACK} (got {args.em_days})")
 
     started = datetime.now(timezone.utc)
     stamp = started.strftime("%Y%m%d_%H%M%S")
@@ -464,6 +636,7 @@ def main() -> int:
     rds = session.client("rds", config=cfg)
     cw = session.client("cloudwatch", config=cfg)
     pi = session.client("pi", config=cfg)
+    logs = session.client("logs", config=cfg)
 
     log(f"Aurora CloudWatch collector v{VERSION} — cluster {args.cluster_identifier} ({args.region})")
     try:
@@ -545,6 +718,14 @@ def main() -> int:
         summary_rows.extend(pi_summary)
         errors.extend(pi_errors)
 
+    em_report: dict = {}
+    if args.enhanced_monitoring:
+        log(f"Enhanced Monitoring ({EM_LOG_GROUP} log group, last {args.em_days} days) ...")
+        em_summary, em_report, em_errors = collect_enhanced_monitoring(
+            logs, instances, out_dir, end, args.em_days, args.em_raw_process_list)
+        summary_rows.extend(em_summary)
+        errors.extend(em_errors)
+
     with open(out_dir / "metric_catalog.csv", "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["namespace", "metric", "scope", "dimensions", "source", "unit_doc", "periods_with_data"])
@@ -572,6 +753,7 @@ def main() -> int:
         "timestamp_rows": total_points, "getmetricdata_metrics_requested": api_metrics,
         "estimated_cloudwatch_cost_usd": round(api_metrics / 1000 * 0.01, 2),
         "performance_insights": pi_report if not args.no_pi else "skipped (--no-pi)",
+        "enhanced_monitoring": em_report if args.enhanced_monitoring else "skipped (not requested)",
         "errors": errors,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
